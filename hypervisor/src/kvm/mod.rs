@@ -1300,8 +1300,9 @@ impl vm::Vm for KvmVm {
         Ok(())
     }
 
-    /// Same-host resume leaves the counter running. Restore or migration may
-    /// advance the guest wall clock.
+    /// A same-host resume sets the counter back to its value at the pause, so
+    /// the guest's counter does not count the time it was paused. Restore or
+    /// migration may advance the guest wall clock.
     #[cfg(target_arch = "aarch64")]
     fn restore_clock(
         &self,
@@ -1309,8 +1310,12 @@ impl vm::Vm for KvmVm {
         saved: &ClockState,
         mode: ClockRestoreMode,
     ) -> vm::Result<()> {
-        let ClockRestoreMode::SnapshotRestore(clock_mode) = mode else {
-            return Ok(());
+        let clock_mode = match mode {
+            // KVM's counter offsets do not move while a vCPU is out of KVM_RUN, so
+            // without this the guest's counter runs through the pause and every
+            // timer that came due fires at once on the resume.
+            ClockRestoreMode::SameHostResume => SnapshotClockMode::Preserve,
+            ClockRestoreMode::SnapshotRestore(clock_mode) => clock_mode,
         };
         // KVM does not rescale the counter frequency across hosts (unlike x86
         // TSC), so a differing destination frequency would scale the elapsed

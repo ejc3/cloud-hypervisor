@@ -309,7 +309,8 @@ impl FromStr for SnapshotClockMode {
 /// use [`SnapshotClockMode`] to decide whether to add elapsed wall time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockRestoreMode {
-    /// Same-host pause -> resume; the clock kept running, nothing to advance.
+    /// Same-host pause -> resume. On x86_64 the clock kept running; on aarch64
+    /// the guest counter is set back to its value at the pause.
     SameHostResume,
     /// Resume from a snapshot or incoming migration using the specified clock mode.
     SnapshotRestore(SnapshotClockMode),
