@@ -530,8 +530,10 @@ mod tests {
         get_dist_regs, get_gicr_typers, get_icc_regs, get_redist_regs, set_dist_regs, set_icc_regs,
         set_redist_regs,
     };
+    use std::sync::Arc;
+
     use crate::arch::aarch64::gic::{Vgic, VgicConfig};
-    use crate::kvm::KvmGicV3Its;
+    use crate::kvm::{KvmGicV3Its, KvmVm};
 
     fn create_test_vgic_config() -> VgicConfig {
         VgicConfig {
@@ -671,5 +673,84 @@ mod tests {
 
         assert_eq!(get_redist_regs(&gic.device, &typer0).unwrap(), expected0);
         assert_eq!(get_redist_regs(&gic.device, &typer1).unwrap(), expected1);
+    }
+
+    /// Reads the input line of SPI `intid` (KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO), which no
+    /// register of the distributor shows to userspace: a user read of GICD_ISPENDR returns
+    /// the latch alone.
+    fn spi_line_level(device: &kvm_ioctls::DeviceFd, intid: u32) -> bool {
+        let base = intid - intid % 32;
+        let mut val: u32 = 0;
+        let mut attr = kvm_bindings::kvm_device_attr {
+            group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO,
+            attr: u64::from(
+                (kvm_bindings::VGIC_LEVEL_INFO_LINE_LEVEL
+                    << kvm_bindings::KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT)
+                    | base,
+            ),
+            addr: &raw mut val as u64,
+            flags: 0,
+        };
+        // SAFETY: attr.addr is a u32 that outlives the call.
+        unsafe { device.get_device_attr(&mut attr) }.unwrap();
+        val & (1 << (intid - base)) != 0
+    }
+
+    /// A VM with one initialised vCPU and its vGIC.
+    fn vm_with_gic() -> (Arc<dyn crate::Vm>, KvmGicV3Its) {
+        let hv = crate::new().unwrap();
+        let vm = hv.create_vm(HypervisorVmConfig::default()).unwrap();
+        let vcpu = vm.create_vcpu(0, None).unwrap();
+        let mut kvi = vcpu.create_vcpu_init();
+        vm.get_preferred_target(&mut kvi).unwrap();
+        vcpu.vcpu_init(&kvi).unwrap();
+        let gic = KvmGicV3Its::new(&*vm, &create_test_vgic_config()).expect("Cannot create gic");
+        (vm, gic)
+    }
+
+    #[test]
+    fn test_a_level_interrupt_asserted_at_the_save_is_asserted_after_the_restore() {
+        // KVM_IRQ_LINE's encoding of an SPI: the type in bits 24 to 27, the INTID below.
+        const KVM_ARM_IRQ_TYPE_SPI: u32 = 1;
+        const KVM_ARM_IRQ_TYPE_SHIFT: u32 = 24;
+        // A level-triggered SPI, raised by a device and not yet acknowledged by the guest.
+        let intid = 32 + 40;
+
+        let (source, source_gic) = vm_with_gic();
+        // KVM starts every SPI edge-triggered. A guest whose device tree says level writes
+        // GICD_ICFGR; this makes the 16 SPIs of `intid`'s register level-triggered.
+        let level: u32 = 0;
+        source_gic
+            .device
+            .set_device_attr(&kvm_bindings::kvm_device_attr {
+                group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+                attr: 0x0C00 + u64::from(intid / 16) * 4,
+                addr: &raw const level as u64,
+                flags: 0,
+            })
+            .unwrap();
+        source
+            .as_any()
+            .downcast_ref::<KvmVm>()
+            .unwrap()
+            .fd
+            .set_irq_line(
+                (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | intid,
+                true,
+            )
+            .unwrap();
+        assert!(spi_line_level(&source_gic.device, intid));
+
+        let state = source_gic.state().unwrap();
+
+        let (_clone, mut clone_gic) = vm_with_gic();
+        clone_gic.set_state(&state).unwrap();
+
+        // Without the line the interrupt is neither latched nor asserted in the clone, and
+        // the guest never takes it.
+        assert!(
+            spi_line_level(&clone_gic.device, intid),
+            "SPI {intid} was asserted at the save and is not asserted after the restore"
+        );
     }
 }
