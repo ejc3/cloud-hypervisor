@@ -6,7 +6,9 @@ mod dist_regs;
 mod icc_regs;
 mod redist_regs;
 
-use dist_regs::{get_dist_regs, read_ctlr, set_dist_regs, write_ctlr};
+use dist_regs::{
+    get_dist_regs, get_spi_line_levels, read_ctlr, set_dist_regs, set_spi_line_levels, write_ctlr,
+};
 use icc_regs::{get_icc_regs, set_icc_regs};
 use kvm_ioctls::DeviceFd;
 use redist_regs::{get_gicr_typers, get_redist_regs, set_redist_regs};
@@ -133,6 +135,11 @@ pub struct Gicv3ItsState {
     its_baser: [u64; 8],
     #[serde(default)]
     dist_addr: Option<u64>,
+    /// The input line of every SPI (KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO), one bitmap of 32
+    /// interrupts per entry from the first SPI. Empty in a state saved by a build without it,
+    /// which restores every line low.
+    #[serde(default)]
+    spi_line_levels: Vec<u32>,
 }
 
 impl Gicv3ItsState {
@@ -380,6 +387,9 @@ impl Vgic for KvmGicV3Its {
 
         let icc_state = get_icc_regs(&self.device, &gicr_typers)?;
 
+        let spi_line_levels =
+            get_spi_line_levels(&self.device, gicr_typers.first().copied().unwrap_or(0))?;
+
         let mut its_baser_state: [u64; 8] = [0; 8];
         for i in 0..8 {
             its_baser_state[i as usize] = gicv3_its_attr_get(
@@ -431,6 +441,7 @@ impl Vgic for KvmGicV3Its {
             its_creadr: its_creadr_state,
             its_baser: its_baser_state,
             dist_addr: Some(self.dist_addr),
+            spi_line_levels,
         }
         .into();
 
@@ -497,6 +508,14 @@ impl Vgic for KvmGicV3Its {
             kvm_bindings::KVM_DEV_ARM_VGIC_GRP_ITS_REGS,
             GITS_CTLR,
             kvm_state.its_ctlr,
+        )?;
+
+        // Last, after the configuration (GICD_ICFGR) and the latches: a line written as
+        // asserted queues its interrupt at once.
+        set_spi_line_levels(
+            &self.device,
+            gicr_typers.first().copied().unwrap_or(0),
+            &kvm_state.spi_line_levels,
         )
     }
 

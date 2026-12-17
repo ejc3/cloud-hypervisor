@@ -6,7 +6,9 @@ use kvm_ioctls::DeviceFd;
 use crate::arch::aarch64::gic::{Error, Result};
 use crate::device::HypervisorDeviceError;
 use crate::kvm::kvm_bindings::{
-    KVM_DEV_ARM_VGIC_GRP_DIST_REGS, KVM_DEV_ARM_VGIC_GRP_NR_IRQS, kvm_device_attr,
+    KVM_DEV_ARM_VGIC_GRP_DIST_REGS, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, KVM_DEV_ARM_VGIC_GRP_NR_IRQS,
+    KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT, KVM_DEV_ARM_VGIC_V3_MPIDR_SHIFT,
+    VGIC_LEVEL_INFO_LINE_LEVEL, kvm_device_attr,
 };
 
 /*
@@ -173,6 +175,62 @@ fn compute_reg_len(gic: &DeviceFd, reg: &DistReg, base: u32) -> Result<u32> {
         }
     }
     Ok(end)
+}
+
+/// The attribute of KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO for the 32 interrupts from `base`. SPIs
+/// are reported the same whatever vCPU the MPIDR in `gicr_typer` names, but it must name one.
+fn line_level_attr(gicr_typer: u64, base: u32, val: &mut u32) -> kvm_device_attr {
+    kvm_device_attr {
+        group: KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO,
+        attr: (gicr_typer & (0xffff_ffff << KVM_DEV_ARM_VGIC_V3_MPIDR_SHIFT))
+            | u64::from(VGIC_LEVEL_INFO_LINE_LEVEL << KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT)
+            | u64::from(base),
+        addr: &raw mut *val as u64,
+        flags: 0,
+    }
+}
+
+/// Get the input line of every SPI (KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO), one bitmap of 32
+/// interrupts per entry from the first SPI. A user read of GICD_ISPENDR returns the latch
+/// alone, so without these a level-triggered interrupt that is asserted and not yet
+/// acknowledged at the save is not pending after the restore.
+pub(super) fn get_spi_line_levels(gic: &DeviceFd, gicr_typer: u64) -> Result<Vec<u32>> {
+    const LAYOUT_IRQ_BASE: u32 = 32;
+    let num_irq = get_interrupts_num(gic)?;
+    let mut levels = Vec::new();
+    for base in (LAYOUT_IRQ_BASE..num_irq).step_by(32) {
+        let mut val = 0;
+        let mut attr = line_level_attr(gicr_typer, base, &mut val);
+        // SAFETY: attr.addr is a u32 that outlives the call.
+        unsafe { gic.get_device_attr(&mut attr) }.map_err(|e| {
+            Error::GetDeviceAttribute(HypervisorDeviceError::GetDeviceAttribute {
+                group: attr.group,
+                attr: attr.attr,
+                source: e.into(),
+            })
+        })?;
+        levels.push(val);
+    }
+    Ok(levels)
+}
+
+/// Set the lines `get_spi_line_levels` read. A state with fewer bitmaps (none, from a build
+/// that did not save them) leaves the remaining lines low, as a new VM has them.
+pub(super) fn set_spi_line_levels(gic: &DeviceFd, gicr_typer: u64, levels: &[u32]) -> Result<()> {
+    const LAYOUT_IRQ_BASE: u32 = 32;
+    let num_irq = get_interrupts_num(gic)?;
+    for (base, level) in (LAYOUT_IRQ_BASE..num_irq).step_by(32).zip(levels) {
+        let mut val = *level;
+        let attr = line_level_attr(gicr_typer, base, &mut val);
+        gic.set_device_attr(&attr).map_err(|e| {
+            Error::SetDeviceAttribute(HypervisorDeviceError::SetDeviceAttribute {
+                group: attr.group,
+                attr: attr.attr,
+                source: e.into(),
+            })
+        })?;
+    }
+    Ok(())
 }
 
 /// Set distributor registers of the GIC.
